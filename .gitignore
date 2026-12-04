@@ -1,0 +1,11 @@
+.env
+ctee_downloader_local.py
+test_image_hosts.py
+__pycache__/
+*.pyc
+.pytest_cache/
+# GitHub Actions runtime output (never commit newspaper data)
+/viewer/public/archive/
+/viewer/public/data.json
+/viewer/public/history.json
+/temp_images/

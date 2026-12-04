@@ -1,0 +1,201 @@
+name: 01 每日剪報
+run-name: ${{ github.event_name == 'schedule' && '每日剪報｜定時執行' || (github.event_name == 'push' && '網站更新｜程式碼更新' || (inputs.mode == '僅更新網站' && '網站更新｜手動執行' || (inputs.mode == '直接補發 LINE' && '每日剪報｜直接補發 LINE' || (inputs.target_date != '' && format('每日剪報｜指定日期 {0}', inputs.target_date) || '每日剪報｜手動執行')))) }}
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'viewer/public/**'
+      - viewer/restore_artifacts.py
+      - viewer/update_history.py
+      - viewer/deploy_pages.py
+  schedule:
+    # Daily 06:00 Asia/Taipei (GitHub scheduled runs may be delayed)
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 執行模式
+        type: choice
+        required: true
+        default: 正常爬蟲及發送
+        options:
+          - 正常爬蟲及發送
+          - 僅更新網站
+          - 直接補發 LINE
+      target_date:
+        description: '指定報紙日期（最近30天，YYYY-MM-DD；僅爬取模式適用）'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ctee-pages
+  cancel-in-progress: false
+
+jobs:
+  daily-hq:
+    name: ${{ (github.event_name == 'push' || inputs.mode == '僅更新網站') && '發布剪報網站' || '抓取剪報、發布網站及發送 LINE' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode != '直接補發 LINE' }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: 取得專案程式碼
+        uses: actions/checkout@v4
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: 安裝 Python 套件
+        if: ${{ github.event_name != 'push' && inputs.mode != '僅更新網站' }}
+        run: python -m pip install -r requirements.txt
+      - name: 使用現有 Chrome 或安裝備用瀏覽器
+        if: ${{ github.event_name != 'push' && inputs.mode != '僅更新網站' }}
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --version
+            echo "CTEE_BROWSER_CHANNEL=chrome" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Chrome is unavailable; installing Playwright Chromium fallback"
+            python -m playwright install chromium
+          fi
+      - name: 確認台灣報紙日期
+        if: ${{ github.event_name != 'push' && inputs.mode != '僅更新網站' }}
+        id: edition
+        env:
+          REQUESTED_DATE: ${{ inputs.target_date || '' }}
+        run: |
+          date="${REQUESTED_DATE:-$(TZ=Asia/Taipei date +%F)}"
+          if ! [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || ! date -d "$date" >/dev/null 2>&1; then
+            echo "::error::Invalid Taiwan edition date"
+            exit 1
+          fi
+          today=$(TZ=Asia/Taipei date +%F)
+          cutoff=$(TZ=Asia/Taipei date -d '29 days ago' +%F)
+          if [[ "$date" < "$cutoff" || "$date" > "$today" ]]; then
+            echo '::error::僅支援最近30天的剪報日期'
+            exit 1
+          fi
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+      - name: 抓取原始畫質報紙圖片
+        if: ${{ github.event_name != 'push' && inputs.mode != '僅更新網站' }}
+        id: issue
+        env:
+          CTEE_USER: ${{ secrets.CTEE_USER }}
+          CTEE_PASS: ${{ secrets.CTEE_PASS }}
+          CTEE_TARGET_DATE: ${{ steps.edition.outputs.date }}
+          CTEE_STRICT_SCAN: '1'
+          CTEE_USE_ARCHIVE_LINKS: ${{ inputs.target_date != '' && '1' || '0' }}
+        run: |
+          export CTEE_CAPTURE_OUTCOME="$RUNNER_TEMP/ctee-capture-outcome"
+          rm -f "$CTEE_CAPTURE_OUTCOME"
+          for delay in 20 60 0; do
+            rm -rf "viewer/public/archive/$CTEE_TARGET_DATE"
+            if python -u viewer/build_preview.py; then
+              case "$(cat "$CTEE_CAPTURE_OUTCOME")" in
+                ready) echo 'ready=true' >> "$GITHUB_OUTPUT" ;;
+                no_matches) echo 'ready=false' >> "$GITHUB_OUTPUT" ;;
+                *) echo 'Unexpected capture outcome' >&2; exit 1 ;;
+              esac
+              exit 0
+            fi
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+          done
+          exit 1
+      - name: 保存當日原始剪報至 Artifact
+        if: steps.issue.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctee-issue-${{ steps.edition.outputs.date }}
+          path: viewer/public/archive/${{ steps.edition.outputs.date }}/
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - name: 彙整最近30天歷史剪報
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CTEE_TARGET_DATE: ${{ steps.issue.outputs.ready == 'true' && steps.edition.outputs.date || '' }}
+        run: python viewer/restore_artifacts.py viewer/public
+      - name: 上傳網站及歷史剪報
+        id: pages_artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: viewer/public/
+          retention-days: 1
+      - name: 發布剪報閱讀網站
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_ARTIFACT_ID: ${{ steps.pages_artifact.outputs.artifact_id }}
+        run: python viewer/deploy_pages.py
+      - name: 確認已發布圖片並發送 LINE 卡片
+        if: steps.issue.outputs.ready == 'true'
+        env:
+          SITE_URL: ${{ steps.publish.outputs.page_url }}
+          EXPECTED_REF: ${{ github.sha }}
+          CTEE_TARGET_DATE: ${{ steps.edition.outputs.date }}
+          LINE_ACCESS_TOKEN: ${{ secrets.LINE_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          LIFF_ID: ${{ secrets.LIFF_ID }}
+        run: python viewer/send_preview.py
+  resend:
+    name: 直接補發已發布剪報
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == '直接補發 LINE' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得專案程式碼
+        uses: actions/checkout@v4
+      - name: 設定 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: 安裝必要套件
+        run: python -m pip install requests
+      - name: 確認已發布剪報並補發 LINE 卡片
+        env:
+          SITE_URL: https://hub-google.github.io/ctee-line-bot/
+          LINE_ACCESS_TOKEN: ${{ secrets.LINE_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          LIFF_ID: ${{ secrets.LIFF_ID }}
+        run: python viewer/send_preview.py
+  keepalive:
+    name: 維持每日排程運作
+    if: github.event_name == 'schedule'
+    continue-on-error: true
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得預設分支
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+          fetch-depth: 1
+          ref: master
+
+      - name: 超過 30 天未更新才建立空白提交
+        shell: bash
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          last=$(git log -1 --format=%ct)
+          age_days=$(( (now - last) / 86400 ))
+          echo "Last commit age: ${age_days} days"
+          if (( age_days < 30 )); then
+            echo "Repository has recent commits; nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keep scheduled workflows active"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
